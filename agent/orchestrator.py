@@ -106,11 +106,12 @@ class NovaRetailOrchestrator:
         """Convert MCP v2.x Tool schemas into Anthropic API tool definitions."""
         anthropic_tools = []
         for tool in mcp_tools:
+            schema = getattr(tool, "input_schema", None) or getattr(tool, "inputSchema", {})
             anthropic_tools.append(
                 {
                     "name": tool.name,
                     "description": tool.description or "",
-                    "input_schema": tool.inputSchema,
+                    "input_schema": schema,
                 }
             )
         return anthropic_tools
@@ -118,10 +119,13 @@ class NovaRetailOrchestrator:
     @staticmethod
     def _extract_mcp_text(call_result: Any) -> str:
         """Extract raw text/JSON string from an MCP v2 CallToolResult."""
-        if getattr(call_result, "structured_content", None) is not None:
-            if isinstance(call_result.structured_content, str):
-                return call_result.structured_content
-            return json.dumps(call_result.structured_content)
+        sc = getattr(call_result, "structured_content", None)
+        if sc is not None:
+            if isinstance(sc, dict) and set(sc.keys()) == {"result"} and isinstance(sc["result"], str):
+                return sc["result"]
+            if isinstance(sc, str):
+                return sc
+            return json.dumps(sc)
 
         parts: list[str] = []
         for item in getattr(call_result, "content", []) or []:
@@ -187,6 +191,8 @@ class NovaRetailOrchestrator:
             tool_name == "escalate_to_human"
             and str(parsed_output.get("status", "")).lower() == "escalated"
         )
+        if escalated:
+            self.last_escalation = parsed_output
 
         return (
             {
@@ -239,3 +245,48 @@ class NovaRetailOrchestrator:
                 ]
 
                 # No tool calls -> return final text response
+                if not tool_use_blocks:
+                    final_texts = [
+                        block.text
+                        for block in response.content
+                        if getattr(block, "type", None) == "text"
+                    ]
+                    return "\n".join(final_texts).strip()
+
+                # Separate read-only tools (parallel) from state-mutating tools (sequential)
+                read_blocks = [b for b in tool_use_blocks if b.name in READ_ONLY_TOOLS]
+                write_blocks = [b for b in tool_use_blocks if b.name not in READ_ONLY_TOOLS]
+
+                tool_results: list[dict[str, Any]] = []
+                should_terminate = False
+
+                if read_blocks:
+                    read_outcomes = await asyncio.gather(
+                        *(self._execute_single_tool(mcp_client, b) for b in read_blocks)
+                    )
+                    for res_block, escalated in read_outcomes:
+                        tool_results.append(res_block)
+                        if escalated:
+                            should_terminate = True
+
+                for b in write_blocks:
+                    res_block, escalated = await self._execute_single_tool(mcp_client, b)
+                    tool_results.append(res_block)
+                    if escalated:
+                        should_terminate = True
+
+                self.messages.append({"role": "user", "content": tool_results})
+
+                if should_terminate:
+                    esc = self.last_escalation or {}
+                    ticket_id = esc.get("ticket_id", "UNKNOWN")
+                    reason = esc.get("handoff_payload", {}).get(
+                        "root_cause_category", "REVIEW_REQUIRED"
+                    )
+                    return (
+                        f"Your request has been escalated to a NovaRetail human support specialist "
+                        f"(Ticket ID: {ticket_id}, Category: {reason}). "
+                        f"A specialist will follow up with you shortly."
+                    )
+
+        return "I apologize, I reached the maximum processing steps for this request. Please contact human support."
