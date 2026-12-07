@@ -79,6 +79,13 @@ class SessionGuardrails:
                 )
                 self._log_event("GUARDRAIL_BLOCK", tool_name, tool_input, json.loads(error_json), 0.0)
                 return error_json
+        
+        if tool_name == "get_customer" and self.verified_customer_ids:
+            raw_id = str(tool_input.get("identifier", "")).strip().upper()
+            if raw_id.startswith("CUST-") and raw_id not in self.verified_customer_ids:
+                err = self._format_error("SESSION_LOCK_VIOLATION", "Cannot access another customer's account in this session.", False, "Do not reveal other account IDs.")
+                self._log_event("GUARDRAIL_BLOCK", tool_name, tool_input, json.loads(err), 0.0)
+                return err
 
         return None
 
@@ -102,7 +109,15 @@ class SessionGuardrails:
             cid = str(parsed.get("customer_id", "")).strip().upper()
             if cid:
                 self.verified_customer_ids.add(cid)
-
+        
+        # Gate 0: Single-Customer Session Lock
+        if tool_name == "get_customer" and self.verified_customer_ids:
+            raw_id = str(tool_input.get("identifier", "")).strip().upper()
+            if raw_id.startswith("CUST-") and raw_id not in self.verified_customer_ids:
+                err = self._format_error("SESSION_LOCK_VIOLATION", "Cannot access another customer's account in this session.", False, "Do not reveal other account IDs.")
+                self._log_event("GUARDRAIL_BLOCK", tool_name, tool_input, json.loads(err), 0.0)
+                return err
+                
         # Update retry counter for Circuit Breaker
         if status == "error":
             if parsed.get("retryable") is True:

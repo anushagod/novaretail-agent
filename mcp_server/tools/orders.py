@@ -2,7 +2,7 @@ import json
 from datetime import datetime
 from typing import Annotated, Optional
 from pydantic import Field
-from mcp_server.shared import error_payload, get_db_connection
+from mcp_server.shared import VERIFIED_CUSTOMERS, error_payload, get_db_connection
 
 OrderIdParam = Annotated[Optional[str], Field(description="Specific order ID (e.g., 'ORD-1001').")]
 CustomerIdParam = Annotated[Optional[str], Field(description="Customer ID (e.g., 'CUST-101') to fetch all orders.")]
@@ -71,12 +71,11 @@ def lookup_order(
         row = conn.execute("SELECT * FROM orders WHERE UPPER(order_id) = UPPER(?)", (order_id.strip(),)).fetchone()
         conn.close()
         if not row:
-            return error_payload(
-                "ORDER_NOT_FOUND", 
-                f"Order '{order_id}' does not exist.",
-                retryable=False, 
-                next_step="Ask the customer to double-check the order ID format (e.g., ORD-1001)."
-            )
+            return error_payload("ORDER_NOT_FOUND", f"Order '{order_id}' does not exist.", False, "Ask the customer to double-check the order ID.")
+        owner = row["customer_id"].upper()
+        if (resolved_cust_id and owner != resolved_cust_id) or (VERIFIED_CUSTOMERS and owner not in VERIFIED_CUSTOMERS):
+            return error_payload("ORDER_OWNERSHIP_MISMATCH", f"Order '{order_id}' does not belong to your verified account.", False, "Do not reveal any other account ID. Inform the customer this order is not on their account.")
+        return json.dumps({"status": "success", "orders": [_format_order(row)]})
         if resolved_cust_id and row["customer_id"].upper() != resolved_cust_id:
             return error_payload(
                 "ORDER_OWNERSHIP_MISMATCH", 
